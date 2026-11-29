@@ -1,0 +1,9 @@
+train: 6568 rows -> data/train.csv
+dev:   825 rows -> data/val.csv
+test:  1749 rows -> data/test.csv
+label meaning: 0 = negative, 1 = positive
+
+(Proposal cited ~6,920 train sentences from the Socher et al. binarization;
+actual reconstructed count was 6,568 -- see paper note on minor
+discrepancy, likely from phrase-text matching edge cases between
+datasetSentences.txt and dictionary.txt in the raw treebank files.)

@@ -1,0 +1,407 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+
+\begin{document}
+
+\title{Reflect-Before-You-Classify: Evaluating Step-Wise Reflection for LLM-Based Text Classification}
+
+\author{
+\IEEEauthorblockN{Youn Thinzar}
+\IEEEauthorblockA{Department of Computer Engineering\\
+King Mongkut's University of Technology Thonburi (KMUTT)\\
+Bangkok, Thailand\\
+68070701708@cpe.kmutt.ac.th}
+}
+
+\maketitle
+
+\begin{abstract}
+Large language model (LLM) text classifiers are typically single-pass: a prompt is issued once, a label is returned, and the prediction is never internally re-examined. This paper tests step-wise reflection, a metacognition-inspired design pattern, as a way to improve classification reliability, comparing an unconditional variant that re-examines every prediction against a confidence-gated variant that reflects only when the model itself signals it is unsure. We evaluate on the Stanford Sentiment Treebank, in both its binary (SST-2) and fine-grained five-class (SST-5) forms, exhaustively on the full validation and test splits rather than a convenience sample, using Qwen2.5-7B-Instruct and a TF-IDF plus logistic regression reference point (79.3\%/80.0\% accuracy on binary val/test; 39.5\%/40.7\% on SST-5). The single-pass LLM baseline reaches 94.2\%/95.8\% accuracy on binary and 52.3\%/53.9\% on SST-5. Unconditional reflection does not reliably help: it slightly lowers binary accuracy on both splits (94.2\% to 94.1\%, 95.8\% to 95.6\%) and shows an inconsistent effect on SST-5 (a gain on validation, a loss on test). The confidence-gated variant, which reflects on only 20--22\% of examples, shows no net effect on binary accuracy, and a gain on SST-5 validation that does not hold up on the test split. In other words, the model's own stated confidence does not reliably point to the predictions that are actually wrong, so step-wise reflection, with or without gating, is close to a wash rather than a free accuracy gain, despite costing 1.2x to 2x additional inference calls.
+\end{abstract}
+
+\section{Introduction}
+
+A text classifier built on a large language model (LLM) is typically used in the simplest way possible: a prompt is sent once, the model returns a label, and that label is taken as final. Nothing looks back at the answer to ask whether it is actually correct -- despite the model being large, capable, and often described as ``intelligent,'' the pipeline built around it is, in this common setup, no different in structure from a decades-old rule-based system that outputs a decision and moves on. A wrong answer at this stage is also silent: nothing notices before that label routes a customer complaint, flags content for moderation, or feeds a sentiment report downstream. The question this paper addresses is therefore not ``can an LLM classify text,'' which is well established, but whether a single, unexamined response should be trusted as final.
+
+Cognitive science suggests one answer need not be final: people routinely revise a first impression on a second look, and cognitive architectures such as Soar and ACT-R formalize a version of this as metacognitive retrospection -- an agent examining its own prior reasoning trace, not just the input in front of it. Wray, Kirk, and Laird \cite{wray2025} recently identified an LLM-native analogue, \textit{step-wise reflection}: an LLM is shown its own prior response and asked to evaluate and, if necessary, correct it, with no external architecture or memory system required. That simplicity is also why its value isn't obvious ahead of time. Double-checking an answer using only information the model already has could go three ways: it could catch real mistakes \cite{madaan2023}, leave correct answers unchanged \cite{yang2025confcritique}, or cause the model to second-guess answers that were already right \cite{huang2024}. All three outcomes show up somewhere in prior work, and the only way to know which one applies here is to test it directly. This paper does not assume step-wise reflection helps -- it treats that as an open question to be answered by experiment.
+
+Concretely, this paper asks: (1) does adding step-wise reflection to a single-pass LLM sentiment classifier measurably change its behavior, and in which direction; (2) is that effect stable across task difficulty, from an easy, near-saturated task to a harder one with more genuine class ambiguity; (3) if unconditional reflection -- checking every prediction regardless of confidence -- is a flawed design, can a confidence-gated variant that only reflects when the model signals uncertainty do better at a fraction of the cost; and (4) what does the pattern of errors reflection does and does not fix reveal about what this kind of self-check can do, given it has no access beyond its own first answer and the input.
+
+To answer these, this paper builds a single-pass baseline and a reflective pipeline for binary sentiment classification on the Stanford Sentiment Treebank, evaluates both exhaustively -- not on a small convenience sample -- on the dataset's dev and test splits, and repeats the comparison on the harder, fine-grained five-class version of the same dataset. Because no part of this pipeline is trained or tuned, dev and test play an identical methodological role, so both are reported rather than test held back as a final check. A confidence-gated variant of the pipeline is also built and evaluated directly, rather than left as a suggestion for future work.
+
+This paper's contributions are:
+\begin{itemize}
+\item A direct, paired comparison of single-pass and reflective LLM classification, evaluated exhaustively on full dev and test splits, isolating the effect of reflection rather than reporting a single aggregate accuracy figure.
+\item An evaluation reporting the asymmetric effect of reflection -- predictions corrected versus predictions broken -- together with the cost in extra model calls it imposes.
+\item A test of whether this effect is stable across task difficulty, running the identical pipeline on both binary SST-2 and fine-grained SST-5.
+\item A confidence-gated variant, built in direct response to the unconditional results, in which self-reported confidence determines whether a second pass is spent at all.
+\item An honest account of what was found, including where it diverged from initial expectations, situated against the dual-process motivation for why reflection was expected to trade speed for reliability rather than improve both for free, and against recent, mixed evidence on whether LLM self-correction reliably helps.
+\end{itemize}
+
+\section{Related Work}
+
+\textbf{LLMs as zero-shot text classifiers.} Before asking whether an LLM's classification can be improved, it is worth establishing that using an LLM as a classifier at all, with no task-specific training, is itself a live and only partially settled approach. Wang, Pang, and Lin \cite{wang2023zeroshot} prompt general-purpose LLMs (including GPT-3.5, GPT-4, and Llama2-70B) as zero-shot classifiers across several text classification datasets and find the approach competitive with, but not uniformly better than, traditional trained classifiers -- strong on some datasets, beaten by a simple recurrent baseline on another. This paper's own non-LLM baseline (Section III) is motivated by the same concern: an LLM's classification ability should be benchmarked against, not simply assumed to exceed, a traditional classifier trained for the specific task.
+
+\textbf{Cognitive design patterns and dual-process framing.} Wray, Kirk, and Laird \cite{wray2025} identify \textit{step-wise reflection} as an emergent, LLM-native pattern. It is functionally similar to metacognitive retrospection in classical cognitive architectures such as Soar and ACT-R: an agent examines its own prior reasoning trace, not just the input in front of it. This sets it apart from patterns that depend on external memory or environment, such as episodic memory or knowledge compilation. Dual-process accounts of human cognition distinguish two modes of thought: System 1, fast and automatic, heuristic judgment, and System 2, slower, effortful, deliberate reasoning \cite{kahneman2011}. This paper borrows the System 1 / System 2 vocabulary throughout to motivate one idea: a second pass should trade speed for reliability, not improve both for free. This vocabulary is only a motivating frame, not a claim that an LLM's two passes work the same way as human cognition. This paper is a direct, narrowly-scoped empirical test of step-wise reflection on a single, well-studied classification task.
+
+\textbf{Self-correcting and reflective LLM agents.} Three prior systems define the broader design space our pipeline sits inside. Madaan et al.'s Self-Refine \cite{madaan2023} shows that LLMs can iteratively improve their own outputs across many generation tasks. It alternates between generation, self-feedback, and refinement, with no additional training. Shinn et al.'s Reflexion \cite{shinn2023} has an agent verbally reflect on task feedback signals. It stores that reflection in an episodic memory buffer to improve decisions on later trials of the same task. Asai et al.'s Self-RAG \cite{asai2023} has a model generate special reflection tokens during generation itself. These tokens let it critique its own output and decide, segment by segment, whether to retrieve supporting evidence or revise what it has produced. All three treat reflection as an iterated, multi-round, or retrieval-coupled process. Our pipeline is simpler: it is restricted to a single classification label, not open-ended generation, and performs at most one reflection pass with no cross-example memory and no retrieval. This is the simplest point in this design space. We chose it so that any measured effect can be attributed to the reflection step itself, not to iteration count, memory accumulation, or retrieved evidence. Table~\ref{tab:comparison} summarizes this positioning along three dimensions: what triggers a revision, how many revision rounds occur, and whether state persists across examples. The confidence-gated variant we evaluate later adds one dimension on top of the unconditional version: a revision trigger conditioned on the model's own stated confidence. Everything else about the design stays fixed.
+
+\textbf{Does self-correction help, and when should it be attempted?} The empirical record here is mixed. This paper's full-scale results (Section IV) land inside that disagreement rather than resolving it cleanly. Huang et al. \cite{huang2024} report that, for reasoning tasks, LLMs prompted to self-correct without external feedback frequently fail to improve. They can even degrade an initially correct answer. Our full-scale results agree with this caution: we also see a null or inconsistent net effect, not a reliable gain. Yang et al. \cite{yang2025confcritique} offer a diagnosis for why. They decompose self-correction into two sub-abilities: a \textit{confidence} component, the ability to leave a correct answer alone, and a \textit{critique} component, the ability to actually fix a wrong one. Common prompting strategies tend to trade one off against the other, instead of improving both together. This decomposition explains our own finding directly: unconditional reflection's problem is specifically a weak confidence component. That is what motivates testing a confidence-gated variant, rather than abandoning reflection outright. Jang et al. \cite{jang2025verbalized} show that training a model to verbalize a calibrated confidence score can, on its own, trigger more self-checking on the answers it is least sure about. Our confidence-gated pipeline (Section III) applies a simpler, prompting-only version of this idea, with no additional training: the model states its confidence alongside its first-pass label, and a second, reflective pass is spent only when that stated confidence is not high.
+
+\begin{table}[h]
+\centering
+\caption{Positioning relative to prior self-reflective LLM pipelines}
+\label{tab:comparison}
+\footnotesize
+\begin{tabular}{@{}p{1.6cm}p{1.9cm}p{1.1cm}p{1.6cm}@{}}
+\toprule
+System & Revision trigger & Rounds & Cross-example memory \\
+\midrule
+Self-Refine \cite{madaan2023} & Self-generated feedback, iterated until stopping criterion & Multiple & None \\
+Reflexion \cite{shinn2023} & External task feedback (e.g. test pass/fail) & Multiple trials & Episodic buffer \\
+Self-RAG \cite{asai2023} & Self-generated reflection tokens, per segment & Per-segment & None \\
+This work (unconditional) & Unconditional self-check of own prior label & Exactly 1 & None \\
+This work (gated) & Self-reported confidence not high & 0 or 1 & None \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{System Architecture \& Methodology}
+
+\subsection{Dataset}
+
+We use the raw Stanford Sentiment Treebank \cite{socher2013}, obtained via its Kaggle mirror. It ships the original fine-grained parse trees -- labeled with 5 classes (very negative, negative, neutral, positive, very positive) -- a phrase dictionary, and continuous sentiment scores in $[0,1]$ for every phrase, including each full sentence. We reconstruct the standard binary SST-2 task ourselves. For each full sentence, we look up its continuous sentiment score and label it negative if the score is $\leq 0.4$, positive if $\geq 0.6$, and drop it as neutral otherwise. Table~\ref{tab:dataset} reports the resulting split sizes. These are close to, but not identical to, the canonical binarization counts in the literature (approximately 6{,}920 training sentences). We attribute this small discrepancy to phrase-text matching edge cases (e.g. escaped punctuation tokens) between the sentence file and the phrase dictionary in this specific data release, not to any difference in the binarization rule itself.
+
+\begin{table}[h]
+\centering
+\caption{Binary SST-2 split sizes used in this study}
+\label{tab:dataset}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Split & Sentences \\
+\midrule
+Train & 6{,}568 \\
+Dev (used as evaluation set) & 825 \\
+Test & 1{,}749 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This pipeline performs no hyperparameter tuning or model selection anywhere. So the dev and test splits play an identical methodological role: both are held-out data the model never sees during training, and neither is used to tune anything. We therefore report results on both splits, rather than treating test as a single final check at the end of a tuning process. We use a fixed random seed (42) wherever sampling is used, identically across all systems compared below.
+
+\subsection{Fine-Grained Extension: SST-5}
+\label{sec:sst5}
+
+Binary SST-2 sentiment is close to saturated for a modern instruction-tuned model (Section~\ref{sec:experiments}). This limits how much headroom a self-monitoring step like reflection has to show its value. To test the pipeline on a harder, lower-ceiling task, we do not switch to a different dataset or domain, since that would confound task difficulty with other differences between corpora. Instead, we evaluate the pipeline on the original fine-grained, five-class form of the same Stanford Sentiment Treebank sentences. We call this SST-5. Rather than binarizing each sentence's continuous sentiment score into positive/negative and dropping the middle range as ambiguous, we bin it into five classes, following the original release's convention: very negative ($[0, 0.2]$), negative ($(0.2, 0.4]$), neutral ($(0.4, 0.6]$), positive ($(0.6, 0.8]$), and very positive ($(0.8, 1.0]$). Unlike the binary task, no sentence is excluded under this binning, since the middle score range is itself a valid class (neutral), not a dropped category. Every other part of the pipeline -- the dataset source, the train/dev/test split structure, the model, and the two-pass reflection mechanism -- stays identical to the binary setting. This way, any difference in the reflection effect between SST-2 and SST-5 can be attributed to task difficulty, not to a confound in setup.
+
+\subsection{Four-System Comparison}
+\label{sec:foursystem}
+
+To isolate the effect of reflection rather than reporting a single accuracy figure, we benchmark four systems on the same full dev and test splits:
+
+\textbf{Traditional ML baseline.} A TF-IDF (unigram and bigram, 20{,}000 features) plus logistic regression classifier ($C=1.0$, up to 1{,}000 iterations), trained on the full training split. We include bigrams alongside unigrams for a specific reason: sentiment-bearing negation (``not good'', ``n't enjoy'') is otherwise invisible to a unigram-only bag-of-words representation. Without bigrams, this baseline's accuracy would be understated, making the LLM conditions look stronger than the comparison actually warrants. This baseline is a non-LLM reference point for the task's overall difficulty, not a state-of-the-art classical system. It is intentionally simple, so its gap to the LLM conditions reflects the task's general learnability, not extensive baseline tuning.
+
+\textbf{Single-pass LLM baseline.} Qwen2.5-7B-Instruct \cite{qwen25} is given a system prompt instructing it to classify the sentiment of the input sentence and respond with \texttt{Label: positive} or \texttt{Label: negative}. The returned label is accepted with no further verification. This is the fast, heuristic condition.
+
+\textbf{Unconditional reflective pipeline.} The same single-pass prediction is followed by a second prompt. This prompt shows the model the original sentence together with its own first-pass label, and asks it to re-examine whether the label is correct. It revises the label only if it detects an inconsistency, and responds with \texttt{Final Label: positive} or \texttt{Final Label: negative}. Every example pays for a second model call, regardless of how confident the first pass was. This is the slower, deliberate condition.
+
+\textbf{Confidence-gated reflective pipeline.} This variant is motivated directly by the unconditional pipeline's own results (Section~\ref{sec:experiments}). It spends the second pass selectively. The first-pass prompt is modified to also ask the model to self-report a confidence level. It responds with both \texttt{Label: \textless positive or negative\textgreater} and \texttt{Confidence: \textless high, medium, or low\textgreater} on the final two lines. The second, reflective pass is issued only when the self-reported confidence is not \texttt{high}. Otherwise, the first-pass label is returned unchanged, at the cost of a single model call. This makes the reflective pass's cost proportional to how often the model expresses doubt, not fixed at every example. One methodological consequence follows from this design: the confidence-asking instruction is a different prompt from the plain classification prompt used by the single-pass baseline and the unconditional pipeline. So the gated pipeline's own first-pass accuracy is not guaranteed to exactly match the single-pass baseline's, even before any reflection occurs. We report both first-pass accuracies separately in Section~\ref{sec:experiments}, rather than assuming they are identical, and discuss this as a threat to validity in Section~\ref{sec:discussion}.
+
+Figure~\ref{fig:arch} illustrates the reflective pipeline. In the second pass, the model's context window acts as a short-term working-memory buffer: it holds the prior prediction so it can be re-examined. This is functionally similar to the working-memory buffers in classical cognitive architectures (e.g. Soar's working memory, ACT-R's buffers), not a long-term episodic memory pattern.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  box/.style={rectangle, draw, rounded corners, align=center, minimum height=0.9cm, minimum width=2.6cm, font=\footnotesize},
+  arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[box] (input) {Input sentence};
+\node[box, below=0.5cm of input] (pass1) {Pass 1: Classify\\(System 1, fast)};
+\node[box, below=0.5cm of pass1] (label1) {First-pass label};
+\node[box, below=0.5cm of label1] (pass2) {Pass 2: Reflect\\(System 2, deliberate)};
+\node[box, below=0.5cm of pass2] (final) {Final label};
+
+\draw[arr] (input) -- (pass1);
+\draw[arr] (pass1) -- (label1);
+\draw[arr] (label1) -- (pass2);
+\draw[arr] (pass2) -- (final);
+\draw[arr] (label1.east) .. controls +(1.4,0) and +(1.4,0) .. (pass2.east)
+  node[midway, right, font=\scriptsize, align=left] {label held in\\working memory};
+\end{tikzpicture}
+\caption{The reflective pipeline. The single-pass baseline consists only of the top two boxes; the unconditional reflective pipeline adds the second pass unconditionally, re-examining the first-pass label held in the model's context window before producing a final label.}
+\label{fig:arch}
+\end{figure}
+
+Figure~\ref{fig:gated} illustrates the confidence-gated variant. It inserts a single decision point between the two passes: the second pass is spent only on examples where the model's own first-pass confidence is not high.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  box/.style={rectangle, draw, rounded corners, align=center, minimum height=0.9cm, minimum width=2.6cm, font=\footnotesize},
+  dec/.style={diamond, draw, align=center, inner sep=1pt, font=\footnotesize},
+  arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[box] (input) {Input sentence};
+\node[box, below=0.5cm of input] (pass1) {Pass 1: Classify\\+ self-report confidence};
+\node[dec, below=0.55cm of pass1] (gate) {Confidence\\high?};
+\node[box, below left=0.9cm and -0.6cm of gate] (keep) {Keep label\\(1 call total)};
+\node[box, below right=0.9cm and -0.6cm of gate] (reflect) {Pass 2: Reflect\\(2 calls total)};
+
+\draw[arr] (input) -- (pass1);
+\draw[arr] (pass1) -- (gate);
+\draw[arr] (gate) -- node[midway, left, font=\scriptsize] {yes} (keep);
+\draw[arr] (gate) -- node[midway, right, font=\scriptsize] {no} (reflect);
+\end{tikzpicture}
+\caption{The confidence-gated pipeline. A second model call is issued only when the first pass self-reports confidence other than ``high,'' making total cost proportional to how often the model expresses doubt.}
+\label{fig:gated}
+\end{figure}
+
+\subsection{Cognitive Framing}
+
+The dual-process framing explains why reflection should trade speed for reliability, not improve both for free. The single-pass baseline corresponds to fast, heuristic inference (System 1). The reflective pipeline corresponds to slower, deliberate re-evaluation (System 2), relying only on the system's own prior output, not an external memory or environment. This clarifies what the four-system comparison in Section~\ref{sec:experiments} is designed to show: whether an explicit self-monitoring step changes a classifier's output in a measurable way, not an assumption that it must improve it. The single-pass baseline, despite being an LLM, has none of this self-examining property. In this specific sense, it is architecturally closer to a conventional classifier.
+
+\subsection{Prompts}
+
+Figure~\ref{fig:prompts} reproduces the two prompts verbatim. The classification system prompt fixes the required output format to a single final line (\texttt{Label: positive} or \texttt{Label: negative}). We parse this by taking the last occurrence of either word in the generated text. If neither word appears, we fall back to a default label -- a defensive measure against malformed generations, which did not occur in practice. The reflection prompt is deliberately conservative: it asks the model to keep the label if it is correct, and change it only if it detects an inconsistency. It does not ask the model to re-derive a label from scratch. This way, any change in output reflects a genuine detected inconsistency, not just response variance from re-asking the same question.
+
+\begin{figure}[h]
+\centering
+\footnotesize
+\fbox{\begin{minipage}{0.45\textwidth}
+\textbf{Classification prompt (pass 1):}\\[2pt]
+\textit{``You are a sentiment classification assistant. Classify the sentiment of the given movie review sentence as either positive or negative. Respond in exactly this format on the final line: Label: \textless positive or negative\textgreater''}\\[6pt]
+\textbf{Reflection prompt (pass 2):}\\[2pt]
+\textit{``Here is a sentence and a predicted sentiment label. Sentence: ``\{sentence\}'' Predicted label: \{pred\_label\}. Carefully re-read the sentence and check whether this label is actually correct. If the predicted label is wrong, correct it. If it is right, keep it. Respond in exactly this format on the final line: Final Label: \textless positive or negative\textgreater''}
+\end{minipage}}
+\caption{The two prompts used by the pipeline, reproduced verbatim.}
+\label{fig:prompts}
+\end{figure}
+
+For the SST-5 variant (Section~\ref{sec:sst5}), we adapt all prompts in one minimal way: the classification instruction lists all five classes (very negative, negative, neutral, positive, very positive) in place of the binary pair, and the required output format is extended accordingly. Everything else stays unchanged: the underlying pipeline structure, the label-parsing logic (taking the last matching class mentioned in the generated text), and the conservative ``keep unless inconsistent'' instruction in the reflection prompt. So the binary and fine-grained conditions differ only in label set, not in pipeline design.
+
+The confidence-gated pipeline's first-pass prompt (Section~\ref{sec:foursystem}) differs from the plain classification prompt in one way: it appends a second required output line: \textit{``Also state how confident you are in that classification. Respond in exactly this format on the final two lines: Label: \textless positive or negative\textgreater\ Confidence: \textless high, medium, or low\textgreater''}. We parse confidence the same way as the label, by taking the last occurrence of \texttt{high}, \texttt{medium}, or \texttt{low} in the generated text, with a default of \texttt{medium} if parsing fails. The reflection prompt itself is identical to the one used by the unconditional pipeline, and is issued only when the parsed confidence is not \texttt{high}.
+
+\subsection{Inference Setup}
+
+All LLM conditions use greedy decoding (\texttt{do\_sample=False}) for determinism, with a maximum of 60 new tokens per generation. All full-scale runs (single-pass, unconditional reflective, and confidence-gated, binary and SST-5) were submitted as SLURM batch jobs to the same university compute cluster. Because of contention for any single GPU type, jobs were scheduled across six GPU partitions interchangeably (L40, RTX 4090, A4000, RTX 4070 Ti, RTX 3080, RTX 3060). The specific node assigned to a given job is not recorded beyond its job ID. So we cannot guarantee every condition ran on identical hardware; we note this as a reproducibility caveat in Section~\ref{sec:experiments}. All four systems ran in bfloat16 with no quantization, confirmed from each run's own logged configuration, so a quantization difference does not confound the results across conditions. Model calls are counted explicitly: the single-pass baseline issues exactly one model call per example, the unconditional reflective pipeline issues exactly two, and the confidence-gated pipeline issues one or two, depending on the first pass's self-reported confidence.
+
+\section{Experiments \& Evaluation}
+\label{sec:experiments}
+
+\subsection{Quantitative Results}
+
+Tables~\ref{tab:results-binary} and~\ref{tab:results-sst5} report accuracy and macro-F1 for all four systems. We evaluate exhaustively on the full dev and test splits (825/1{,}749 sentences for binary; 1{,}044/2{,}125 for SST-5), not a sampled subset.
+
+\begin{table}[h]
+\centering
+\caption{Binary (SST-2): accuracy / macro-F1, full dev and test splits}
+\label{tab:results-binary}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+System & Val Acc & Val F1 & Test Acc & Test F1 \\
+\midrule
+TF-IDF + LogReg & 0.7927 & 0.7922 & 0.7999 & 0.7995 \\
+Single-pass LLM & 0.9418 & 0.9418 & 0.9583 & 0.9582 \\
+Unconditional Reflective & 0.9406 & 0.9405 & 0.9560 & 0.9559 \\
+Confidence-Gated\textsuperscript{\textdagger} & 0.9442 & 0.9442 & 0.9588 & 0.9588 \\
+\bottomrule
+\end{tabular}
+\\[2pt]
+\footnotesize\textsuperscript{\textdagger}The gated pipeline's own first-pass prompt differs from the plain classification prompt (Section~\ref{sec:foursystem}), so its pre-reflection accuracy is not guaranteed to match the single-pass baseline's exactly; see Section~\ref{sec:discussion}.
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{SST-5 (5-class): accuracy / macro-F1, full dev and test splits}
+\label{tab:results-sst5}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+System & Val Acc & Val F1 & Test Acc & Test F1 \\
+\midrule
+TF-IDF + LogReg & 0.3946 & 0.3331 & 0.4071 & 0.3399 \\
+Single-pass LLM & 0.5230 & 0.4221 & 0.5388 & 0.4453 \\
+Unconditional Reflective & 0.5307 & 0.4493 & 0.5369 & 0.4553 \\
+Confidence-Gated\textsuperscript{\textdagger} & 0.5144 & 0.3849 & 0.5162 & 0.3898 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two patterns hold across both splits of both tasks. First, the LLM conditions clear the traditional baseline by a wide margin on binary sentiment (roughly 15 points), and by a narrower but still substantial margin on SST-5 (roughly 11--13 points). This fits with fine-grained sentiment being a genuinely harder task for all systems, not one where the LLM's advantage is uniform. Second, binary sentiment is close to saturated for this model family (94--96\% single-pass accuracy), while SST-5 is far from saturated (52--54\% single-pass accuracy on a 5-way task). This gives reflection meaningfully more headroom to matter on SST-5, if it matters at all -- exactly the comparison the SST-5 extension (Section~\ref{sec:sst5}) was designed to enable.
+
+Unconditional reflection's effect, however, runs in different directions depending on task and split. On binary, it is a net negative at both val (94.18\%$\to$94.06\%) and test (95.83\%$\to$95.60\%). On SST-5, it is a net positive on val (52.30\%$\to$53.07\%, with a larger macro-F1 gain, 0.4221$\to$0.4493) but a net negative on test (53.88\%$\to$53.69\%). This is not the clean, single-directional improvement a pilot-scale result might suggest. Section~\ref{sec:effect} quantifies exactly how (un)stable this effect is.
+
+\subsection{Reflection Effect}
+\label{sec:effect}
+
+Table~\ref{tab:effect} breaks the accuracy change down by its effect on the cases the first pass got right versus wrong, for the unconditional reflective pipeline. This follows our evaluation design: we compare paired pre- and post-reflection outputs, rather than relying on the aggregate accuracy figure alone.
+
+\begin{table}[h]
+\centering
+\caption{Unconditional reflection effect, conditioned on first-pass outcome}
+\label{tab:effect}
+\footnotesize
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Task / Split & & Count & \\
+\midrule
+Binary Val & Pass-1 wrong (48) & Fixed: 4 & Still wrong: 44 \\
+ & Pass-1 right (777) & Broken: 5 & Still right: 772 \\
+Binary Test & Pass-1 wrong (73) & Fixed: 7 & Still wrong: 66 \\
+ & Pass-1 right (1{,}676) & Broken: 11 & Still right: 1{,}665 \\
+SST-5 Val & Pass-1 wrong (498) & Fixed: 34 & Still wrong: 464 \\
+ & Pass-1 right (546) & Broken: 26 & Still right: 520 \\
+SST-5 Test & Pass-1 wrong (980) & Fixed: 42 & Still wrong: 938 \\
+ & Pass-1 right (1{,}145) & Broken: 46 & Still right: 1{,}099 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On binary sentiment, reflection breaks slightly more than it fixes on both splits (val: 4 fixed vs. 5 broken; test: 7 fixed vs. 11 broken). On SST-5, it fixes more than it breaks on val (34 vs. 26), but the relationship nearly inverts on test (42 vs. 46). No split shows the strictly one-directional, never-harmful pattern that a small convenience sample can make reflection look like. At full scale, reflection is always a mix of fixes and breaks. Which direction wins is close to a coin flip in three of the four task/split combinations.
+
+Table~\ref{tab:mcnemar} reports McNemar's exact test on the paired pass-1/final predictions, for both pipeline variants and all four task/split combinations. This tells us whether any of these effects is distinguishable from chance.
+
+\begin{table}[h]
+\centering
+\caption{McNemar's exact test, paired pass-1 vs. final predictions}
+\label{tab:mcnemar}
+\footnotesize
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Pipeline & Task / Split & Fixed & Broken & $p$ \\
+\midrule
+Unconditional & Binary Val & 4 & 5 & 1.000 \\
+Unconditional & Binary Test & 7 & 11 & 0.481 \\
+Unconditional & SST-5 Val & 34 & 26 & 0.366 \\
+Unconditional & SST-5 Test & 42 & 46 & 0.749 \\
+Confidence-Gated & Binary Val & 6 & 6 & 1.000 \\
+Confidence-Gated & Binary Test & 10 & 10 & 1.000 \\
+Confidence-Gated & SST-5 Val & 14 & 2 & 0.004 \\
+Confidence-Gated & SST-5 Test & 18 & 20 & 0.871 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+None of the four unconditional-reflection splits reaches conventional significance. One result does: confidence-gated reflection on SST-5 val ($p=0.004$). But it fails to replicate on the larger SST-5 test split ($p=0.871$, net effect reversed in sign). This is the signature of noise around a true null effect, not a real, reproducible gain -- especially since test is the larger of the two splits, and so has more, not less, statistical power to detect a real effect of the same size. We discuss this non-replication, and the broader implication that self-reported confidence does not reliably flag correctable errors, in Section~\ref{sec:discussion}.
+
+\subsection{Confusion Matrices and Qualitative Error Analysis}
+\label{sec:cm-qual}
+
+A full per-class confusion-matrix breakdown (binary: predicted-vs-gold counts; SST-5: the 5$\times$5 equivalent), together with a qualitative look at specific corrected, broken, and persistently-wrong examples at full scale, would directly extend the aggregate numbers in Tables~\ref{tab:effect} and~\ref{tab:mcnemar}. This requires processing the per-example \texttt{jsonl} output logs directly, which this revision does not yet include. We flag this explicitly, rather than reuse the specific illustrative examples from an earlier 200-example pilot run of this pipeline -- those are not representative of the full-scale results reported here -- or fabricate new ones. This is the next concrete step before submission. It will be computed directly from the raw per-example output logs already saved alongside this run and included in the code repository (Appendix).
+
+\subsection{Confidence-Gated Pipeline: Cost-Reduced Reflection}
+\label{sec:gated-results}
+
+Table~\ref{tab:gated-cost} reports how often the confidence-gated pipeline actually spends a second model call, i.e. how often the model's own first-pass confidence is not \texttt{high}, together with the resulting fixed/broken counts already summarized in Table~\ref{tab:mcnemar}.
+
+\begin{table}[h]
+\centering
+\caption{Confidence-gated pipeline: reflection rate and effect}
+\label{tab:gated-cost}
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Task / Split & \% Reflected & Fixed & Broken & Net \\
+\midrule
+Binary Val & 20.4\% (168/825) & 6 & 6 & 0 \\
+Binary Test & 21.8\% (382/1{,}749) & 10 & 10 & 0 \\
+SST-5 Val & 23.2\% (242/1{,}044) & 14 & 2 & +12 \\
+SST-5 Test & 22.6\% (481/2{,}125) & 18 & 20 & $-$2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The model self-reports confidence other than high on roughly one-fifth to one-quarter of examples, across both tasks and splits. This is also roughly how much of the unconditional pipeline's inference cost the gated variant avoids (Section~\ref{sec:cost}). On binary sentiment, this targeting produces an exactly symmetric null effect on both splits: fixed equals broken, independently, at both val and test. This is, if anything, a cleaner null result than the unconditional pipeline's slightly-net-negative one. Gating does not make binary reflection net helpful, but it does make its failure to help perfectly balanced, rather than mildly harmful. On SST-5, gating produces the one nominally significant result in this study (val, $p=0.004$), but it does not survive replication on test ($p=0.871$, Table~\ref{tab:mcnemar}). We interpret this as showing that self-reported confidence, at least elicited this simply, is not a reliable signal of which predictions are worth revisiting.
+
+\subsection{Cost}
+\label{sec:cost}
+
+Table~\ref{tab:calls} reports total model calls per system, task, and split combined (val+test).
+
+\begin{table}[h]
+\centering
+\caption{Total model calls (val + test combined)}
+\label{tab:calls}
+\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+System & Binary & SST-5 \\
+\midrule
+Single-pass LLM & 2{,}574 & 3{,}169 \\
+Unconditional Reflective & 5{,}148 & 6{,}338 \\
+Confidence-Gated & 3{,}124 & 3{,}892 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The unconditional pipeline always pays the full 2x cost (5{,}148 vs. 2{,}574 calls on binary; 6{,}338 vs. 3{,}169 on SST-5), regardless of whether that second pass helps. On three of four splits (Section~\ref{sec:effect}), it does not help. The confidence-gated pipeline cuts this overhead substantially: 3{,}124 calls versus 5{,}148 on binary (a 39\% reduction relative to unconditional reflection), and 3{,}892 versus 6{,}338 on SST-5 (also a 39\% reduction). Yet it still produces statistically indistinguishable-from-null results on three of its four splits, and one non-replicating positive result on the fourth. Put plainly: gating does not buy back a reliable accuracy gain at full scale in this study. But it does buy back a large fraction of the unconditional pipeline's wasted cost, since most of that cost was never purchasing a real effect in the first place. Where a net gain is measured at all (SST-5 val, confidence-gated), it costs 242 additional reflection calls for 12 net corrections ($\approx$20 reflection calls per net correction). The corresponding SST-5 test result does not replicate and is a net loss, so no stable per-correction cost figure can be reported for this task with confidence.
+
+\subsection{Reproducibility}
+
+All systems ran in a Python 3.11 virtual environment, with PyTorch, Hugging Face Transformers, and the \texttt{kagglehub} client for dataset retrieval (pinned versions in the repository's \texttt{requirements.txt}). Full-scale wall-clock runtime (both passes, where applicable) was: binary val/test 202.1s/428.6s (single-pass and unconditional reflective combined run) and 224.3s/470.4s (confidence-gated); SST-5 val/test 265.6s/531.5s (unconditional) and 203.1s/401.0s (confidence-gated). These figures exclude one-time model weight download and loading. The traditional ML baseline trains and evaluates in well under a second on CPU. A single fixed seed (42) controls all randomness, governing both the TF-IDF/logistic-regression training and any sampling in the pipeline; generation itself is deterministic (greedy decoding). As noted in Section~\ref{sec:foursystem}, the confidence-gated runs were scheduled across several GPU partitions interchangeably, due to cluster contention. So exact per-example latency is not perfectly comparable across conditions, even though the reported accuracy and call-count results are unaffected by which GPU model executed them.
+
+\section{Discussion \& Future Work}
+\label{sec:discussion}
+
+\subsection{Interpreting a Null and Non-Replicating Result}
+
+We report this result as close to a wash, not an improvement. We argue this is itself the honest and informative outcome of the experiment as designed. On binary sentiment, both pipeline variants produce effects that are statistically indistinguishable from chance on every split (Table~\ref{tab:mcnemar}). Unconditional reflection is a slight net negative on both val and test. Confidence-gated reflection is an exactly symmetric null: fixed equals broken, independently, on both splits -- about as clean a null result as an evaluation of this kind can produce. On SST-5, the picture is less clean but no more encouraging. Unconditional reflection helps on val and hurts on test, by comparable margins. Confidence-gated reflection's one nominally significant result (val, $p=0.004$) inverts in sign on the larger test split ($p=0.871$). A result that reverses sign on the split with more statistical power, not less, is the signature of noise fluctuating around a true null effect -- not a real one that a bigger sample would confirm.
+
+This fits the proposal's own framing of this comparison: we set out to evaluate \textit{whether} the self-monitoring step measurably and reliably alters behavior, not to assert in advance \textit{that} it must improve accuracy. It is also a more decisive answer than our earlier pilot-scale result could give. At full scale, across two tasks, four systems, and two independent splits each, there is no task/split combination in this study where step-wise reflection -- unconditional or confidence-gated -- produces a reproducible net improvement.
+
+This result is also worth situating against Huang et al.'s finding \cite{huang2024}: LLM self-correction frequently fails to help, and can actively degrade correct answers, on reasoning tasks evaluated without external feedback. Our full-scale results agree with this caution, rather than contradicting it. Unconditional reflection breaks more predictions than it fixes on binary sentiment -- a much shorter-horizon, lower-ambiguity task than the multi-step reasoning problems in that work. This suggests the failure mode Huang et al. describe is not specific to long reasoning chains. Yang et al.'s decomposition of self-correction \cite{yang2025confcritique} gives this a concrete diagnosis. They split self-correction into a confidence component (leaving correct answers alone) and a critique component (fixing wrong ones). Our full-scale numbers show a specifically weak confidence component: the pipeline does not reliably leave correct predictions alone. This is exactly the problem a confidence gate was meant to address -- and exactly the problem it did not solve, since self-reported confidence turned out not to correlate reliably with whether a prediction was worth revisiting.
+
+\subsection{Cognitive Limitations and Edge Cases}
+
+Reflection, as implemented here, can only re-examine the consistency between a sentence and the model's own prior label, using information already available in the prompt. It has no way to retrieve context that was never presented to it -- such as the surrounding movie review from which an SST sentence was extracted. This is a meaningful difference from human metacognitive retrospection, which can draw on background knowledge well beyond the immediate problem statement. Our reflection step inherits all of the first pass's information limits, and only adds a second look at the same bounded information. Relatedly, the unconditional prompt asks for a binary keep-or-change decision, not a confidence estimate. So genuine uncertainty and confident-but-wrong cases are treated identically. The confidence-gated variant asks for an estimate directly, but our results show that estimate does not reliably predict which predictions are actually wrong. In short, this implementation of step-wise reflection is a check for internal consistency, not for correctness against ground truth. This is precisely the limitation Wray et al. anticipate when they distinguish step-wise reflection from patterns with external feedback, noting it evaluates ``correctness and adequacy without external/oracular feedback'' \cite{wray2025}.
+
+\subsection{Limitations and Threats to Validity}
+
+This study has five main limitations. First, it evaluates a single model family (Qwen2.5-7B-Instruct) and a single underlying dataset, SST, in two label-granularity variants. The null and inconsistent effects observed here may not transfer to other model families, sizes, or genuinely different tasks and domains. Second, the confidence-gated pipeline's first-pass prompt differs from the plain single-pass prompt: it appends a confidence-reporting instruction (Section~\ref{sec:foursystem}). So its pre-reflection accuracy is not guaranteed to match the single-pass baseline's exactly, and indeed does not on SST-5 (macro-F1 0.3849 gated vs. 0.4221 single-pass on val). This conflates, to an unknown degree, the effect of gating with the effect of the confidence-asking instruction itself. Third, a full per-class confusion-matrix breakdown and a qualitative look at specific corrected, broken, and persistently-wrong examples (Section~\ref{sec:cm-qual}) remain to be computed from the raw per-example logs. The quantitative, paired-prediction results in Section~\ref{sec:experiments} do not depend on this analysis, but it would clarify \textit{which} examples and error types drive the effects we report. Fourth, the runs were scheduled across six different GPU models, due to cluster contention (Section~\ref{sec:foursystem}). All runs used identical software and precision, but hardware is not perfectly controlled across every condition. Fifth, only 4--8\% of examples show any discordant (changed) prediction, in any single task/split/pipeline combination (Tables~\ref{tab:effect} and~\ref{tab:gated-cost}). So the observed null/mixed pattern is also consistent with sampling noise in a low-discordance regime, not a specific cognitive mechanism. Separately, the unconditional reflection prompt explicitly tells the model the label \textit{may} be wrong. This could in principle bias it toward changing labels more than purely internal doubt would. Our design measures the net effect on paired predictions regardless of the mechanism producing it, and that net effect is, at full scale, not reliably positive either way.
+
+\subsection{Future Work}
+
+Four directions follow directly from what this study did and did not establish. First, the immediate next step is computing the full-scale confusion matrices and a systematic qualitative error categorization (Section~\ref{sec:cm-qual}) from the already-collected raw output logs. This may reveal structured subpopulations -- for example, specific syntactic patterns, or the fine-grained classes adjacent to the true label in SST-5 -- where reflection's effect is more than noise, even though the aggregate effect is not. Second, self-reported confidence did not reliably predict which first-pass predictions were worth revisiting. So future work should test better-calibrated gating signals: output token probabilities, self-consistency across repeated sampled generations, or a model explicitly trained to verbalize calibrated confidence \cite{jang2025verbalized}. This is a reason to improve the gating signal, not to conclude that confidence-gating as a general strategy has failed. Third, repeating this comparison across multiple model families and sizes would clarify whether the specific null/non-replicating pattern observed here is a property of sentiment classification as a task, or an artifact of this particular model's calibration. Fourth, evaluating on a genuinely different task and domain -- rather than two label-granularity variants of the same source dataset -- would test whether these findings generalize beyond movie-review sentiment at all.
+
+\section{Conclusion}
+
+We built and evaluated, at full scale, four systems for sentiment classification: a traditional ML baseline, a single-pass LLM, an unconditionally reflective LLM pipeline, and a confidence-gated reflective variant. We tested all four on both binary (SST-2) and fine-grained five-class (SST-5) sentiment, using the complete dev and test splits of each, not a convenience sample. Neither form of step-wise reflection produces a reliable accuracy improvement. Unconditional reflection is a net negative on binary sentiment, and inconsistent across splits on SST-5. The confidence-gated variant produces an exactly symmetric null effect on binary, and one result on SST-5 that is significant on validation but fails to replicate, with reversed sign, on the larger test split. We interpret this as evidence that a model's self-reported confidence does not, at least elicited this simply, reliably identify which of its own predictions are worth a second look. This is a specific, falsifiable claim, and this study's full statistical power -- unlike an earlier small-sample pilot -- is actually positioned to support it. We report this honestly as a negative-leaning result, rather than retrofitting the evaluation to find an improvement. We argue that this kind of adequately-powered null result is itself a useful contribution to an empirical literature on LLM self-correction that remains genuinely mixed.
+
+\section*{Appendix: Code Repository}
+The full implementation (data preparation, baseline, single-pass and reflective LLM pipelines, and SLURM job scripts) is available at: \url{<REPOSITORY_LINK_TO_BE_ADDED>}. Setup instructions, environment requirements (Python 3.11, PyTorch, Transformers, kagglehub), and execution commands are provided in the repository's README.
+
+\begin{thebibliography}{00}
+
+\bibitem{wray2025} R.~E. Wray, J.~R. Kirk, and J.~E. Laird, ``Applying Cognitive Design Patterns to General LLM Agents,'' \textit{arXiv preprint arXiv:2505.07087}, 2025.
+
+\bibitem{madaan2023} A.~Madaan, N.~Tandon, P.~Gupta, S.~Hallinan, L.~Gao, S.~Wiegreffe, U.~Alon, N.~Dziri, S.~Prabhumoye, Y.~Yang, S.~Gupta, B.~P. Majumder, K.~Hermann, S.~Welleck, A.~Yazdanbakhsh, and P.~Clark, ``Self-Refine: Iterative Refinement with Self-Feedback,'' in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{shinn2023} N.~Shinn, F.~Cassano, A.~Gopinath, K.~Narasimhan, and S.~Yao, ``Reflexion: Language Agents with Verbal Reinforcement Learning,'' in \textit{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{huang2024} J.~Huang, X.~Chen, S.~Mishra, H.~S. Zheng, A.~W. Yu, X.~Song, and D.~Zhou, ``Large Language Models Cannot Self-Correct Reasoning Yet,'' in \textit{International Conference on Learning Representations (ICLR)}, 2024.
+
+\bibitem{socher2013} R.~Socher, A.~Perelygin, J.~Wu, J.~Chuang, C.~D. Manning, A.~Y. Ng, and C.~Potts, ``Recursive Deep Models for Semantic Compositionality Over a Sentiment Treebank,'' in \textit{Proceedings of the 2013 Conference on Empirical Methods in Natural Language Processing (EMNLP)}, 2013, pp. 1631--1642.
+
+\bibitem{qwen25} Qwen Team, Alibaba Group, ``Qwen2.5 Technical Report,'' \textit{arXiv preprint arXiv:2412.15115}, 2024.
+
+\bibitem{kahneman2011} D.~Kahneman, \textit{Thinking, Fast and Slow}. New York, NY, USA: Farrar, Straus and Giroux, 2011.
+
+\bibitem{asai2023} A.~Asai, Z.~Wu, Y.~Wang, A.~Sil, and H.~Hajishirzi, ``Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection,'' in \textit{International Conference on Learning Representations (ICLR)}, 2024.
+
+\bibitem{yang2025confcritique} Z.~Yang, Y.~Zhang, Y.~Wang, Z.~Xu, J.~Lin, and Z.~Sui, ``Confidence v.s. Critique: A Decomposition of Self-Correction Capability for LLMs,'' in \textit{Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (ACL)}, 2025, pp. 3998--4014.
+
+\bibitem{jang2025verbalized} C.~Jang, M.~Choi, Y.~Kim, H.~Lee, and J.~Lee, ``Verbalized Confidence Triggers Self-Verification: Emergent Behavior Without Explicit Reasoning Supervision,'' \textit{arXiv preprint arXiv:2506.03723}, 2025.
+
+\bibitem{wang2023zeroshot} Z.~Wang, Y.~Pang, and Y.~Lin, ``Large Language Models Are Zero-Shot Text Classifiers,'' \textit{arXiv preprint arXiv:2312.01044}, 2023.
+
+\end{thebibliography}
+
+\end{document}

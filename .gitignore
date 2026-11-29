@@ -1,0 +1,30 @@
+# data (downloaded fresh by src/prepare_data*.py)
+data/
+
+# generated results (reproducible from src/ + the raw treebank data)
+results/*.json
+results/*.jsonl
+!results/README.md
+
+# python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+reflect-env/
+*.egg-info/
+
+# SLURM logs
+logs/
+
+# model caches
+model_cache/
+.cache/
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
+
+# OS cruft
+.DS_Store
