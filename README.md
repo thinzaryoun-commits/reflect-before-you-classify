@@ -7,13 +7,13 @@ answers that question empirically on the Stanford Sentiment Treebank,
 comparing a non-LLM baseline, a single-pass LLM classifier, an
 "unconditional" reflective pipeline (always re-checks its own answer),
 and a confidence-gated reflective pipeline (only re-checks when it
-self-reports low/medium confidence) — on both binary (SST-2) and
+self-reports low/medium confidence) on both binary (SST-2) and
 fine-grained 5-class (SST-5) sentiment classification.
 
 **Headline finding:** reflection fixes about as many answers as it
 breaks. Across every split and every gating strategy, McNemar's exact
 test finds the accuracy change from reflection statistically
-indistinguishable from chance — the model's self-reported confidence
+indistinguishable from chance, the model's self-reported confidence
 does not reliably flag which predictions are actually wrong. See
 `results/README.md` for the full numbers and `paper/paper.tex` /
 `paper/paper.pdf` for the write-up.
